@@ -1,7 +1,8 @@
 // Motor de precios. Un solo lugar decide cuanto sale cada item.
 //
 // Prioridad:
-//  1. Si la celda trae un $, ese precio manda y NO se multiplica por cantidad.
+//  1. Si la celda trae un $, ese precio manda y NO se multiplica por cantidad,
+//     salvo que el usuario elija el cálculo automático desde el armado.
 //     "3 kg promo $5650" son $5650, no 3 x $2200.
 //  2. Si el item se pesa y hay peso real cargado: peso x precio por kg,
 //     redondeado al multiplo de $5 (regla sacada de las cuentas reales:
@@ -34,7 +35,7 @@ export function calcularItem(item, col, pesoReal = null) {
     return { precio: item.precioManual, estimado: false, base: 'manual' };
   }
 
-  if (item.precioFijado !== null && item.precioFijado !== undefined) {
+  if (!item.calculoAutomatico && item.precioFijado !== null && item.precioFijado !== undefined) {
     return { precio: item.precioFijado, estimado: false, base: 'celda' };
   }
 

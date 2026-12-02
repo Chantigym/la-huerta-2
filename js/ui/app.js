@@ -53,6 +53,8 @@ const estado = {
   tildados: new Set(),   // productos ya cosechados
   tildes: new Set(),     // ítems ya puestos en la bolsa
   pesos: new Map(),      // peso real por ítem
+  cantidades: new Map(), // cantidades ajustadas en el armado
+  preciosAutomaticos: new Set(), // ítems recalculados desde cantidad y precio de lista
   enviadas: new Set(),   // cuentas ya mandadas
   ordenPuntos: [],
   alias: {},
@@ -154,6 +156,8 @@ async function cargar(archivo) {
     estado.tildes = new Set();
     estado.tildados = new Set();
     estado.pesos = new Map();
+    estado.cantidades = new Map();
+    estado.preciosAutomaticos = new Set();
     estado.enviadas = new Set();
     estado.ordenPuntos = estado.lista.puntos.map((p) => p.codigo);
     estado.iBolsa = 0;
@@ -1155,7 +1159,7 @@ function balanzaDe(pedido, item, refrescar) {
 /** Lo que saldría este ítem si no hubiera un precio puesto a mano. */
 function precioAutomatico(item) {
   const col = estado.lista.columnas.find((c) => c.indice === item.columnaIndice);
-  const calc = calcularItem({ ...item, precioManual: null }, col, item.pesoReal);
+  const calc = calcularItem({ ...item, precioManual: null, calculoAutomatico: true }, col, item.pesoReal);
   return calc ? calc.precio : 0;
 }
 
@@ -1182,6 +1186,18 @@ function ponerPrecio(pedido, item, valor) {
   // El total de la bolsa se rehace acá mismo: si lo dejáramos para el que
   // llama, alcanza con que uno se olvide para que la bolsa muestre un número
   // viejo. El total siempre sale de las líneas.
+  recalcularPedido(pedido);
+  guardarLuego();
+}
+
+function actualizarPrecioAutomatico(pedido, item, activar) {
+  const clave = claveItem(pedido, item);
+  item.calculoAutomatico = activar;
+  if (activar) estado.preciosAutomaticos.add(clave);
+  else estado.preciosAutomaticos.delete(clave);
+  item.precioManual = null;
+  estado.preciosManuales.delete(clave);
+  recalcularItem(item);
   recalcularPedido(pedido);
   guardarLuego();
 }
@@ -1220,17 +1236,23 @@ function abrirItem(pedido, item, refrescar) {
   gPrecio.append(lab);
 
   const nota = crear('p', { className: 'ayuda' });
-  const volver = crear('button', { className: 'fila-boton', textContent: 'Volver al precio de lista' });
+  const modoPrecio = crear('button', { className: 'fila-boton' });
 
   const refrescarHoja = () => {
     const auto = precioAutomatico(item);
     const aMano = item.precioManual !== null && item.precioManual !== undefined;
     nota.textContent = aMano
-      ? `Puesto a mano. Solo, saldría ${moneda(auto)}. No se mueve aunque cargues los kilos.`
+      ? `Puesto a mano. Con el cálculo automático saldría ${moneda(auto)}.`
+      : item.calculoAutomatico
+        ? `Cálculo automático: ${numero(item.cantidad)} ${item.unidad || item.unidadCol || ''} × precio de lista.`
       : (item.sePesa && item.pesoReal
         ? `Sale de la balanza: ${numero(item.pesoReal)} kg.`
         : 'Sale de la lista. Si lo cambiás acá, queda fijo.');
-    volver.hidden = !aMano;
+    modoPrecio.textContent = item.calculoAutomatico
+      ? item.precioFijado !== null && item.precioFijado !== undefined
+        ? 'Volver al precio de la opción del pedido'
+        : 'Volver al precio de lista'
+      : 'Recalcular automáticamente';
     campo.value = String(item.precioFinal);
     if (item._pintarPrecio) item._pintarPrecio();
     if (refrescar) refrescar();
@@ -1241,22 +1263,30 @@ function abrirItem(pedido, item, refrescar) {
     if (v === '') return;
     const n = Number(v.replace(',', '.'));
     if (!Number.isFinite(n) || n < 0) return;
-    // Si le ponés exactamente lo que ya salía, no hace falta fijarlo.
-    ponerPrecio(pedido, item, n === precioAutomatico(item) ? null : n);
+    if (n === precioAutomatico(item)) {
+      actualizarPrecioAutomatico(pedido, item, true);
+    } else {
+      ponerPrecio(pedido, item, n);
+    }
     refrescarHoja();
   };
   campo.addEventListener('change', aplicar);
 
-  volver.addEventListener('click', () => { ponerPrecio(pedido, item, null); refrescarHoja(); });
-  gPrecio.append(nota, volver);
+  modoPrecio.addEventListener('click', () => {
+    actualizarPrecioAutomatico(pedido, item, !item.calculoAutomatico);
+    refrescarHoja();
+  });
+  gPrecio.append(nota, modoPrecio);
   cuerpo.append(gPrecio);
 
-  // --- cuánto, solo para lo que agregaste vos ---
-  if (item.agregado) {
+  // --- cantidad ---
+  {
     const gCant = crear('section', { className: 'grupo' });
     gCant.append(crear('h3', { textContent: 'Cuánto' }));
     const cc = crear('input', {
-      type: 'number', inputMode: 'decimal', min: '0', step: '0.5', value: String(item.cantidad),
+      type: 'number', inputMode: 'decimal', min: '0.01',
+      step: item.unidad === 'kg' || item.unidadCol === 'kg' ? '0.5' : '1',
+      value: String(item.cantidad),
     });
     cc.setAttribute('aria-label', 'Cuánto de ' + item.nombreCorto);
     const lc = crear('label', { className: 'fila-campo columna' });
@@ -1264,13 +1294,18 @@ function abrirItem(pedido, item, refrescar) {
     gCant.append(lc);
     cc.addEventListener('change', () => {
       const n = Number(cc.value.replace(',', '.'));
-      if (!Number.isFinite(n) || n <= 0) return;
+      if (!Number.isFinite(n) || n <= 0) {
+        cc.value = String(item.cantidad);
+        return;
+      }
+      const clave = claveItem(pedido, item);
       item.cantidad = n;
       item.cantidadCosecha = n;
+      estado.cantidades.set(clave, n);
       const reg = estado.agregados.find((a) =>
         a.claveCliente === pedido.claveCliente && a.columnaIndice === item.columnaIndice);
       if (reg) reg.cantidad = n;
-      recalcularItem(item);
+      actualizarPrecioAutomatico(pedido, item, true);
       guardarLuego();
       cerrarSabanas();
       pintarArmado();
@@ -1848,6 +1883,8 @@ function guardarLuego() {
     guardarAvance(estado.lista.fecha, {
       tildes: [...estado.tildes],
       pesos: Object.fromEntries(estado.pesos),
+      cantidades: Object.fromEntries(estado.cantidades),
+      automaticos: [...estado.preciosAutomaticos],
       ordenPuntos: estado.ordenPuntos,
       cosechados: [...estado.tildados],
       enviadas: [...estado.enviadas],
@@ -1886,6 +1923,8 @@ async function recuperarAvance() {
     estado.tildados = new Set(g.cosechados || []);
     estado.enviadas = new Set(g.enviadas || []);
     estado.pesos = new Map(Object.entries(g.pesos || {}));
+    estado.cantidades = new Map(Object.entries(g.cantidades || {}).map(([k, v]) => [k, Number(v)]));
+    estado.preciosAutomaticos = new Set(g.automaticos || []);
     if (g.ordenPuntos && g.ordenPuntos.length) estado.ordenPuntos = g.ordenPuntos;
 
     // El orden importa: primero los pedidos enteros que no vinieron por el
@@ -1909,6 +1948,11 @@ async function recuperarAvance() {
     for (const p of estado.lista.pedidos) {
       for (const item of p.items) {
         const clave = claveItem(p, item);
+        if (estado.cantidades.has(clave)) {
+          item.cantidad = estado.cantidades.get(clave);
+          item.cantidadCosecha = item.cantidad;
+        }
+        if (estado.preciosAutomaticos.has(clave)) item.calculoAutomatico = true;
         const peso = estado.pesos.get(clave);
         if (peso !== undefined && peso !== null && peso !== '') item.pesoReal = Number(peso);
         if (estado.preciosManuales.has(clave)) item.precioManual = estado.preciosManuales.get(clave);
